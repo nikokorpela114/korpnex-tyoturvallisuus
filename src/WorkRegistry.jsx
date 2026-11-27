@@ -3,12 +3,46 @@
 // Erillään turvallisuuspuolen Asiakkaat/Työmaat-osioista (taulut wl_clients,
 // wl_sites). Kun työpäivälle valitaan työmaa, asiakas, hinnat, km ja
 // ALV-käsittely täyttyvät näistä automaattisesti.
+// Työmaalle voi antaa omat hinnat (€/h, €/km, urakan kerroin, km- ja päivärahan
+// laskutus). Tyhjä kenttä = asiakkaan hinta (siteRates alla).
 import React, { useEffect, useState } from 'react'
 import { sb } from './supabaseClient.js'
-import { KIND_LABELS, VAT_MODE_LABELS, num, fmtEur, fmtNum, clientInfoLines } from './worklog.js'
+import { KIND_LABELS, VAT_MODE_LABELS, DEFAULT_SETTINGS, num, fmtEur, fmtNum, clientInfoLines } from './worklog.js'
 
 const str = v => (v === null || v === undefined ? '' : String(v).replace('.', ','))
+
+// Työmaan hinnat: työmaalle asetettu arvo ensin, sitten asiakkaan, sitten Asetusten oletus.
+// Tyhjä (null) kenttä työmaalla = käytetään asiakkaan hintaa.
+const has = v => v !== null && v !== undefined && v !== ''
+export function siteRates(site, client, settings = DEFAULT_SETTINGS, kind = site?.kind) {
+  const pick = k => (has(site?.[k]) ? num(site[k]) : has(client?.[k]) ? num(client[k]) : null)
+  const siteHour = has(site?.hourly_rate) ? num(site.hourly_rate) : null
+  return {
+    hourlyRate: siteHour ?? (kind === 'konsultointi' ? num(settings.consultRate) : (pick('hourly_rate') ?? num(settings.hourlyRate))),
+    kmRate: pick('km_rate') ?? num(settings.kmRate),
+    multiplier: pick('multiplier') ?? num(settings.multiplier),
+    billPerDiem: typeof site?.bill_per_diem === 'boolean' ? site.bill_per_diem : !!client?.bill_per_diem,
+    kmBillable: typeof site?.km_billable === 'boolean' ? site.km_billable : null, // null = ei muuteta
+    own: { hourly: siteHour !== null, km: has(site?.km_rate), multiplier: has(site?.multiplier) },
+  }
+}
 const numOrNull = v => (String(v ?? '').trim() === '' ? null : num(v))
+// Kolmitilainen valinta: '' = asiakkaan mukaan, 'kylla' / 'ei' = työmaan oma
+const tri = v => (v === true ? 'kylla' : v === false ? 'ei' : '')
+const triVal = v => (v === 'kylla' ? true : v === 'ei' ? false : null)
+const SITE_RATE_KEYS = ['hourly_rate', 'km_rate', 'multiplier', 'km_billable', 'bill_per_diem']
+// Työmaan omat hinnat lyhyesti listaan
+export function siteRateText(s) {
+  return [
+    s.hourly_rate != null && `${fmtEur(s.hourly_rate)}/h`,
+    s.km_rate != null && `${fmtEur(s.km_rate)}/km`,
+    s.multiplier != null && `TES × ${str(s.multiplier)}`,
+    s.km_billable === false && 'km ei laskuteta',
+    s.km_billable === true && 'km laskutetaan',
+    s.bill_per_diem === true && 'päivärahat laskutetaan',
+    s.bill_per_diem === false && 'ei päivärahoja',
+  ].filter(Boolean).join(' · ')
+}
 
 // --- Asiakaslomake ------------------------------------------------------------
 export function ClientModal({ client, onClose, onSaved, showToast, settings }) {
@@ -97,12 +131,17 @@ export function ClientModal({ client, onClose, onSaved, showToast, settings }) {
 }
 
 // --- Työmaalomake -------------------------------------------------------------
-export function SiteModal({ site, clients, defaultClientId, onClose, onSaved, onNewClient, showToast }) {
+export function SiteModal({ site, clients, defaultClientId, onClose, onSaved, onNewClient, showToast, settings = DEFAULT_SETTINGS }) {
   const [d, setD] = useState(() => ({
     name: site?.name || '', address: site?.address || '', km: str(site?.km),
     kind: site?.kind || 'tunti', notes: site?.notes || '',
     client_id: site?.client_id || defaultClientId || clients[0]?.id || '',
+    hourly_rate: str(site?.hourly_rate), km_rate: str(site?.km_rate), multiplier: str(site?.multiplier),
+    km_billable: tri(site?.km_billable), bill_per_diem: tri(site?.bill_per_diem),
   }))
+  const hasOwn = SITE_RATE_KEYS.some(k => site?.[k] != null)
+  const [showRates, setShowRates] = useState(hasOwn)
+  const cl = clients.find(c => String(c.id) === String(d.client_id))
   const [saving, setSaving] = useState(false)
   const set = (k, v) => setD(x => ({ ...x, [k]: v }))
   // Juuri lisätty asiakas valitaan automaattisesti
@@ -112,16 +151,27 @@ export function SiteModal({ site, clients, defaultClientId, onClose, onSaved, on
   async function save() {
     if (!d.name.trim()) { showToast('⚠ Kirjoita työmaan nimi'); return }
     if (!d.client_id) { showToast('⚠ Valitse asiakas'); return }
+    const rates = {
+      hourly_rate: numOrNull(d.hourly_rate), km_rate: numOrNull(d.km_rate), multiplier: numOrNull(d.multiplier),
+      km_billable: triVal(d.km_billable), bill_per_diem: triVal(d.bill_per_diem),
+    }
+    const anyRate = Object.values(rates).some(v => v !== null)
     const row = {
       name: d.name.trim(), address: d.address.trim() || null, km: numOrNull(d.km),
       kind: d.kind, notes: d.notes.trim() || null, client_id: Number(d.client_id),
+      // Hintasarakkeet vain kun niitä käytetään, jotta tallennus toimii ennen tietokannan päivitystä
+      ...(anyRate || hasOwn ? rates : {}),
     }
     setSaving(true)
     const res = site?.id
       ? await sb.from('wl_sites').update(row).eq('id', site.id).select()
       : await sb.from('wl_sites').insert([row]).select()
     setSaving(false)
-    if (res.error) { console.error('wl_sites save failed:', res.error); showToast('⚠ Tallennus epäonnistui'); return }
+    if (res.error) {
+      console.error('wl_sites save failed:', res.error)
+      showToast(/column|schema cache/i.test(res.error.message || '') ? '⚠ Työmaan omat hinnat vaativat tietokannan päivityksen (supabase/tyoajat.sql)' : '⚠ Tallennus epäonnistui')
+      return
+    }
     showToast(site?.id ? '✓ Työmaa päivitetty' : '✓ Työmaa lisätty')
     onSaved(res.data?.[0])
   }
@@ -162,6 +212,32 @@ export function SiteModal({ site, clients, defaultClientId, onClose, onSaved, on
             <select className="kx-input" value={d.kind} onChange={e => set('kind', e.target.value)}>
               {Object.entries(KIND_LABELS).map(([k, l]) => <option key={k} value={k}>{l}</option>)}
             </select></label>
+          <div className="kx-wl-wide">
+            <button type="button" className="kx-wl-linkbtn" style={{ color: '#0878E8', fontSize: 13.5 }} aria-expanded={showRates} onClick={() => setShowRates(v => !v)}>
+              {showRates ? '▾' : '▸'} Työmaan omat hinnat{hasOwn && !showRates ? ' (käytössä)' : ' (vapaaehtoinen)'}
+            </button>
+          </div>
+          {showRates && <>
+            <div className="kx-hint kx-wl-wide" style={{ marginTop: -4 }}>Jätä tyhjäksi, niin käytetään asiakkaan {cl ? `(${cl.name}) ` : ''}hintoja. Hinnat koskevat uusia kirjauksia tällä työmaalla.</div>
+            <label className="kx-wl-field"><span>Tuntihinta € (alv 0)</span>
+              <input className="kx-input" inputMode="decimal" placeholder={`oletus: ${str(d.kind === 'konsultointi' ? settings.consultRate : (cl?.hourly_rate ?? settings.hourlyRate))}`} value={d.hourly_rate} onChange={e => set('hourly_rate', e.target.value)} /></label>
+            <label className="kx-wl-field"><span>Km-hinta €</span>
+              <input className="kx-input" inputMode="decimal" placeholder={`oletus: ${str(cl?.km_rate ?? settings.kmRate)}`} value={d.km_rate} onChange={e => set('km_rate', e.target.value)} /></label>
+            <label className="kx-wl-field"><span>Urakan kerroin (TES-hinta ×)</span>
+              <input className="kx-input" inputMode="decimal" placeholder={`oletus: ${str(cl?.multiplier ?? settings.multiplier)}`} value={d.multiplier} onChange={e => set('multiplier', e.target.value)} /></label>
+            <label className="kx-wl-field"><span>Kilometrit asiakkaalle</span>
+              <select className="kx-input" value={d.km_billable} onChange={e => set('km_billable', e.target.value)}>
+                <option value="">Kuten ennenkin (ei muutosta)</option>
+                <option value="kylla">Laskutetaan</option>
+                <option value="ei">Ei laskuteta</option>
+              </select></label>
+            <label className="kx-wl-field"><span>Päivärahat asiakkaalle</span>
+              <select className="kx-input" value={d.bill_per_diem} onChange={e => set('bill_per_diem', e.target.value)}>
+                <option value="">Asiakkaan mukaan ({cl?.bill_per_diem ? 'laskutetaan' : 'ei laskuteta'})</option>
+                <option value="kylla">Laskutetaan</option>
+                <option value="ei">Ei laskuteta</option>
+              </select></label>
+          </>}
           <label className="kx-wl-field kx-wl-wide"><span>Muistiinpano</span>
             <input className="kx-input" placeholder="esim. avain työmaatoimistosta" value={d.notes} onChange={e => set('notes', e.target.value)} /></label>
         </div>
@@ -229,6 +305,7 @@ export default function WorkRegistry({ clients, sites, onEditClient, onEditSite 
                           <span className={`kx-wl-kind kx-wl-kind-${s.kind}`}>{KIND_LABELS[s.kind]}</span>
                           {[s.address, s.km != null && `${fmtNum(num(s.km))} km meno-paluu`].filter(Boolean).join(' · ')}
                         </div>
+                        {siteRateText(s) && <div className="kx-wl-period" style={{ marginTop: 2 }}>💶 Omat hinnat: {siteRateText(s)}</div>}
                       </div>
                     </button>
                     <button className="kx-btn-ghost kx-btn-sm kx-wl-edit" onClick={() => onEditSite(s)} aria-label="Muokkaa työmaata">✏️</button>
