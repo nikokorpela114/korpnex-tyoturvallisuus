@@ -40,7 +40,7 @@ import {
   isBillable, billingState, BILLING_LABELS, workHours, dayTravel,
 } from './worklog.js'
 import { downloadWorkbook } from './worklogXlsx.js'
-import WorkRegistry, { ClientModal, SiteModal } from './WorkRegistry.jsx'
+import WorkRegistry, { ClientModal, SiteModal, siteRates } from './WorkRegistry.jsx'
 import { downloadUkkoTravelClaim } from './ukkoMatkalasku.js'
 import DriveLog, { TripModal, OpenTripBanner } from './DriveLog.jsx'
 import { DayStartModal, DayPanel, DAYFLOW_CSS } from './DayFlow.jsx'
@@ -317,19 +317,21 @@ export default function WorkLog({ showToast }) {
     return (site && clientById(site.client_id)) || clients.find(c => c.name.trim().toLowerCase() === (e.client_name || '').trim().toLowerCase()) || null
   }
 
-  // Työmaan valinta täyttää asiakkaan, ALV:n, km:t ja hinnat
+  // Työmaan valinta täyttää asiakkaan, ALV:n, km:t ja hinnat.
+  // Hinnat: työmaan oma hinta → asiakkaan hinta → Asetusten oletus (siteRates).
   function applySite(d, site, ctx = {}) {
     const client = clientById(site.client_id, ctx.clients || clients)
     const kind = d.id ? d.kind : site.kind
-    const rate = kind === 'konsultointi' ? settings.consultRate : (client?.hourly_rate ?? settings.hourlyRate)
+    const r = siteRates(site, client, settings, kind)
     const next = {
       ...d, site_id: site.id, site: site.name, client_name: client?.name || d.client_name,
       vat_mode: client?.vat_mode || 'kaannetty', kind, freeText: false,
-      hourly_rate: str(rate),
+      hourly_rate: str(r.hourlyRate),
       km: site.km != null ? str(site.km) : d.km,
-      km_rate: str(client?.km_rate ?? settings.kmRate),
-      multiplier: str(client?.multiplier ?? settings.multiplier),
-      per_diem_billable: !!client?.bill_per_diem,
+      km_rate: str(r.kmRate),
+      multiplier: str(r.multiplier),
+      per_diem_billable: r.billPerDiem,
+      ...(r.kmBillable !== null ? { km_billable: r.kmBillable } : {}),
     }
     return withPerDiem(next)
   }
@@ -463,10 +465,10 @@ export default function WorkLog({ showToast }) {
       }),
     }))
   }
-  // Tuntirivi urakan ohessa (esim. siivous): tuntihinta oletuksena asiakkaan €/h
+  // Tuntirivi urakan ohessa (esim. siivous): tuntihinta oletuksena työmaan tai asiakkaan €/h
   const emptyHourLine = () => {
     const site = draft?.site_id && sites.find(x => x.id === draft.site_id)
-    const rate = (site && clientById(site.client_id)?.hourly_rate) || num(draft?.hourly_rate) || settings.hourlyRate
+    const rate = (site && siteRates(site, clientById(site.client_id), settings, 'tunti').hourlyRate) || num(draft?.hourly_rate) || settings.hourlyRate
     return { tyolaji: '', maara: '', yksikko: 'h', tes: str(rate), hourly: true }
   }
 
@@ -1571,6 +1573,7 @@ export default function WorkLog({ showToast }) {
           site={siteEdit.id ? siteEdit : null}
           defaultClientId={siteEdit.client_id}
           clients={clients.filter(c => !c.archived)}
+          settings={settings}
           showToast={showToast}
           onNewClient={() => setClientEdit({ _forSite: true })}
           onClose={() => { setSiteEdit(null); siteForDraftRef.current = false }}
