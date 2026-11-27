@@ -19,6 +19,7 @@ import {
   num, round2, fmtNum, fmtEur, fmtTime, fmtDuration, timeToMin, calcHours, suggestPerDiem, allocateDayKm, PER_DIEM_LABELS,
   TES_NIMIKKEET, findNimike, unitPrice, UNITS, MATERIAL_UNITS,
 } from './worklog.js'
+import { siteRates } from './WorkRegistry.jsx'
 
 const MATERIAL_SUGGESTIONS = ['Silikoni', 'Elastinen saumausmassa', 'Akryylimassa', 'Pohjanauha', 'Primer', 'Puhdistusaine', 'Maalarinteippi']
 
@@ -390,7 +391,8 @@ const shortName = n => String(n || '').replace(/^Elementti- ja ikkunasauma/, 'el
 function DayAmountsModal({ entry, sites, clients, settings, onClose, onSaved, showToast }) {
   const site = entry.site_id && sites.find(x => x.id === entry.site_id)
   const client = site && clients.find(c => c.id === site.client_id)
-  const hourRate = num(client?.hourly_rate) || num(entry.hourly_rate) || num(settings.hourlyRate)
+  // Tuntirivin hinta: työmaan oma €/h → asiakkaan €/h → kirjauksen tuntihinta → oletus
+  const hourRate = (site && siteRates(site, client, settings, 'tunti').hourlyRate) || num(entry.hourly_rate) || num(settings.hourlyRate)
   const multiplier = num(entry.multiplier) || num(settings.multiplier) || 1.75
   const emptyU = () => ({ tyolaji: '', maara: '', yksikko: 'jm', tes: '' })
   const fromEntry = () => {
