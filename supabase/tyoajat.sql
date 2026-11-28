@@ -291,3 +291,12 @@ revoke all on function public.wl_mark_invoiced(bigint[], text, bigint, text, dat
 revoke all on function public.wl_cancel_invoice(bigint, bigint[]) from public, anon;
 grant execute on function public.wl_mark_invoiced(bigint[], text, bigint, text, date, numeric, numeric, jsonb) to authenticated;
 grant execute on function public.wl_cancel_invoice(bigint, bigint[]) to authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 2026-11: työmaakohtaiset hinnat. Tyhjä (null) = asiakkaan hinta / ei muutosta.
+-- ---------------------------------------------------------------------------
+alter table public.wl_sites add column if not exists hourly_rate   numeric;  -- €/h alv 0
+alter table public.wl_sites add column if not exists km_rate       numeric;  -- €/km asiakkaalle
+alter table public.wl_sites add column if not exists multiplier    numeric;  -- urakka TES-hinta × kerroin
+alter table public.wl_sites add column if not exists km_billable   boolean;  -- laskutetaanko km:t
+alter table public.wl_sites add column if not exists bill_per_diem boolean;  -- laskutetaanko päivärahat
