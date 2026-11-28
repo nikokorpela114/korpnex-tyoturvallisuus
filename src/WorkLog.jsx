@@ -394,6 +394,11 @@ export default function WorkLog({ showToast }) {
     })
   }
   const setD = (k, v) => setDraft(d => ({ ...d, [k]: v }))
+  // Tuntityöpäivän tunnit omalle nimetylle riville laskulle (esim. "Palokatkoja 5,5 h × 40 €").
+  // Kirjaus laskutetaan sen jälkeen riveistä kuten Päivän määrissä; tunnit lasketaan kellonajoista.
+  function nameHours() {
+    setDraft(d => ({ ...d, kind: 'urakka', _named: true, lines: [{ tyolaji: '', maara: d.hours, yksikko: 'h', tes: d.hourly_rate, hourly: true }] }))
+  }
   function setKind(kind) {
     setDraft(d => {
       let rate = d.hourly_rate
@@ -1069,6 +1074,8 @@ export default function WorkLog({ showToast }) {
               const t = entryTotals(e, settings)
               const st = billingState(e)
               const tv = travelByDay.get(e.work_date)
+              // Pelkät nimetyt tuntirivit (esim. Palokatkoja) näytetään tuntityönä
+              const kindShown = e.kind === 'urakka' && (e.lines || []).length && e.lines.every(l => l.hourly) ? 'tunti' : e.kind
               // Väliotsikko: kuukausi-, 2 viikon ja yli viikon omassa välissä viikoittain, vuodessa kuukausittain
               const byWeek = mode === 'month' || mode === 'twoweek' || (mode === 'custom' && daysBetween(range.from, range.to) >= 7)
               const groupKey = mode === 'year' ? monthKey(e.work_date) : byWeek ? periodKey('week', e.work_date) : null
@@ -1096,7 +1103,7 @@ export default function WorkLog({ showToast }) {
                     <div className="kx-wl-row-body">
                       <div className="kx-wl-row-title">{e.client_name}{e.site ? `, ${e.site}` : ''}</div>
                       <div className="kx-wl-row-sub">
-                        <span className={`kx-wl-kind kx-wl-kind-${e.kind}`}>{KIND_LABELS[e.kind]}</span>
+                        <span className={`kx-wl-kind kx-wl-kind-${kindShown}`}>{KIND_LABELS[kindShown]}</span>
                         {e.start_time && e.end_time && `${fmtTime(e.start_time)}–${fmtTime(e.end_time)}${e.break_minutes ? ` (−${e.break_minutes} min)` : ''} · `}
                         {what}
                         {e.materials?.length > 0 && ` · ${e.materials.map(m => `${m.nimi} ${fmtNum(m.maara)} ${m.yksikko}`).join(', ')}`}
@@ -1316,15 +1323,23 @@ export default function WorkLog({ showToast }) {
                   <span>Tuntihinta € (alv 0)</span>
                   <input className="kx-input" inputMode="decimal" value={draft.hourly_rate} onChange={e => setD('hourly_rate', e.target.value)} />
                 </label>
+                {draft.kind === 'tunti' && (
+                  <div className="kx-wl-wide">
+                    <button type="button" className="kx-wl-linkbtn" style={{ color: '#0878E8', fontSize: 13.5, marginTop: 0 }} onClick={nameHours}>✏️ Anna tunneille nimi laskulle (esim. Palokatkoja, Siivous)</button>
+                    <div className="kx-hint" style={{ marginTop: 2 }}>Laskulla lukee muuten "{settings.invoiceTitle || 'Tuntityö'}". Voit myös jakaa päivän tunnit usealle riville eri hinnoilla.</div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="kx-wl-lines">
                 <datalist id="kx-wl-tyolajit">{TYOLAJIT.map(t => <option key={t} value={t} />)}</datalist>
                 <datalist id="kx-wl-tuntilajit">{TUNTILAJIT.map(t => <option key={t} value={t} />)}</datalist>
                 <datalist id="kx-wl-kohdat">{[...new Set(draft.lines.map(l => (l.kohta || '').trim()).filter(Boolean))].map(t => <option key={t} value={t} />)}</datalist>
-                <div className="kx-wl-line kx-wl-line-head" aria-hidden="true">
-                  <span className="kx-wl-line-name">Nimike</span><span>Määrä</span><span>Yks.</span><span>TES €/yks.</span><span>Laskutus</span>
-                </div>
+                {draft.lines.some(l => !l.hourly) && (
+                  <div className="kx-wl-line kx-wl-line-head" aria-hidden="true">
+                    <span className="kx-wl-line-name">Nimike</span><span>Määrä</span><span>Yks.</span><span>TES €/yks.</span><span>Laskutus</span>
+                  </div>
+                )}
                 {draft.lines.map((l, i) => {
                   if (l.hourly) return null
                   const p = unitPrice(l, draft.multiplier)
@@ -1351,20 +1366,20 @@ export default function WorkLog({ showToast }) {
                       </select>
                       <input className="kx-input kx-input-sm" inputMode="decimal" placeholder="TES €" aria-label="TES-hinta €/yksikkö" value={l.tes} onChange={e => setLine(i, 'tes', e.target.value)} />
                       <div className="kx-wl-line-calc">{p ? `${fmtEur(p)}/${l.yksikko} · ${fmtEur(round2(num(l.maara) * p))}` : '–'}</div>
-                      {draft.lines.filter(x => !x.hourly).length > 1 && <button className="kx-icon-btn" aria-label="Poista rivi" onClick={() => setD('lines', draft.lines.filter((_, j) => j !== i))}>✕</button>}
+                      {(draft.lines.filter(x => !x.hourly).length > 1 || draft.lines.some(x => x.hourly)) && <button className="kx-icon-btn" aria-label="Poista rivi" onClick={() => setD('lines', draft.lines.filter((_, j) => j !== i))}>✕</button>}
                     </div>
                   )
                 })}
                 <div className="kx-wl-lines-foot">
-                  <button className="kx-btn-ghost kx-btn-sm" onClick={() => setD('lines', [...draft.lines, { ...emptyLine(), kohta: [...draft.lines].reverse().find(l => !l.hourly)?.kohta || '' }])}>＋ Rivi</button>
+                  <button className="kx-btn-ghost kx-btn-sm" onClick={() => setD('lines', [...draft.lines, { ...emptyLine(), kohta: [...draft.lines].reverse().find(l => !l.hourly)?.kohta || '' }])}>＋ Urakkarivi</button>
                   <label className="kx-wl-inline">
                     Kerroin
                     <input className="kx-input kx-input-sm" style={{ width: 70 }} inputMode="decimal" value={draft.multiplier} onChange={e => setD('multiplier', e.target.value)} />
                   </label>
                 </div>
-                <div className="kx-hint">TES-hinta laskimesta (teslaskin.mittaviiva.fi) × kerroin = laskutushinta.</div>
+                {draft.lines.some(l => !l.hourly) && <div className="kx-hint">TES-hinta laskimesta (teslaskin.mittaviiva.fi) × kerroin = laskutushinta.</div>}
 
-                <div className="kx-wl-section-title" style={{ marginTop: 6 }}>Tuntityö urakan lisäksi</div>
+                <div className="kx-wl-section-title" style={{ marginTop: 6 }}>{draft.lines.some(l => !l.hourly) ? 'Tuntityö urakan lisäksi' : 'Tunnit laskulle'}</div>
                 {draft.lines.some(l => l.hourly) && (
                   <div className="kx-wl-line kx-wl-hourline kx-wl-line-head" aria-hidden="true">
                     <span className="kx-wl-line-name">Mitä tehtiin</span><span>Tunnit</span><span>€/h</span><span>Laskutus</span>
@@ -1375,7 +1390,7 @@ export default function WorkLog({ showToast }) {
                   const p = unitPrice(l, draft.multiplier)
                   return (
                     <div key={i} className="kx-wl-line kx-wl-hourline">
-                      <input className="kx-input kx-input-sm kx-wl-line-name" list="kx-wl-tuntilajit" placeholder="esim. Siivous" value={l.tyolaji} onChange={e => setLine(i, 'tyolaji', e.target.value)} />
+                      <input className="kx-input kx-input-sm kx-wl-line-name" list="kx-wl-tuntilajit" placeholder="esim. Palokatkoja" autoFocus={!!draft._named && !l.tyolaji} value={l.tyolaji} onChange={e => setLine(i, 'tyolaji', e.target.value)} />
                       <input className="kx-input kx-input-sm" inputMode="decimal" placeholder="h" aria-label="Tunnit" value={l.maara} onChange={e => setLine(i, 'maara', e.target.value)} />
                       <input className="kx-input kx-input-sm" inputMode="decimal" placeholder="€/h" aria-label="Tuntihinta" value={l.tes} onChange={e => setLine(i, 'tes', e.target.value)} />
                       <div className="kx-wl-line-calc">{p && num(l.maara) ? `${fmtNum(num(l.maara))} h × ${fmtEur(p)} = ${fmtEur(round2(num(l.maara) * p))}` : 'tunnit × €/h'}</div>
