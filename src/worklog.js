@@ -654,7 +654,12 @@ export function ukkoText(entries, settings = DEFAULT_SETTINGS) {
   }
   return out.join('\n')
 }
-// Viesti tilaajan ryhmään: työmaittain, kohdittain, määrät ilman hintoja
+// Viesti tilaajan ryhmään: työmaittain, kohdittain, määrät ilman hintoja.
+// Sama kohta kirjoitettuna hieman eri tavoin ("Enso 1-kerros" / "Enso, 1-kerros")
+// yhdistyy, ja kun kohtia on useampi, loppuun tulee Yhteensä-osio, jossa samat
+// nimikkeet (esim. kaikki 0…5 mm) on laskettu yhteen.
+const kohtaKey = s => String(s || '').toLowerCase().replace(/[.,;:]/g, ' ').replace(/\s+/g, ' ').trim()
+const byName = (a, b) => a.localeCompare(b, 'fi', { numeric: true })
 export function groupMessageText(entries) {
   const bySite = new Map()
   for (const e of [...entries].sort((a, b) => a.work_date.localeCompare(b.work_date))) {
@@ -665,7 +670,8 @@ export function groupMessageText(entries) {
   const blocks = []
   for (const [site, list] of bySite) {
     const out = [`${site} ${datesText(list.map(e => e.work_date), false)}`]
-    const kohdat = new Map() // kohta → Map(nimike|yks → määrä)
+    const kohdat = new Map() // kohtaKey → { label, rows: Map(nimike|yks → määrä) }
+    const totals = new Map() // nimike|yks → määrä kaikista kohdista
     // Tunnit hinnoittain: eri hinnalla tehdyt (esim. palokatkot 40 €/h) omalle rivilleen
     const hours = new Map(), mats = new Map()
     const addHours = (name, qty, price) => {
@@ -682,10 +688,11 @@ export function groupMessageText(entries) {
           addHours((l.tyolaji || 'tunnit').trim(), q, l.tes)
           continue
         }
-        const kohta = (l.kohta || '').trim()
-        if (!kohdat.has(kohta)) kohdat.set(kohta, new Map())
-        const m = kohdat.get(kohta), key = `${(l.tyolaji || 'Urakkatyö').trim()}|${unitOut(l.yksikko)}`
+        const kk = kohtaKey(l.kohta)
+        if (!kohdat.has(kk)) kohdat.set(kk, { label: (l.kohta || '').trim(), rows: new Map() })
+        const m = kohdat.get(kk).rows, key = `${(l.tyolaji || 'Urakkatyö').trim()}|${unitOut(l.yksikko)}`
         m.set(key, round2((m.get(key) || 0) + q))
+        totals.set(key, round2((totals.get(key) || 0) + q))
       }
       for (const x of e.materials || []) {
         const q = num(x.maara)
@@ -696,10 +703,16 @@ export function groupMessageText(entries) {
       }
     }
     const ks = [...kohdat.keys()].sort((a, b) => (a ? 1 : 0) - (b ? 1 : 0)) // ilman kohtaa ensin
+    const line = ([key, q]) => { const [n, u] = key.split('|'); return `${n}: ${fmtNum(q)} ${u}` }
     for (const k of ks) {
       out.push('')
-      if (k) out.push(k)
-      for (const [key, q] of kohdat.get(k)) { const [n, u] = key.split('|'); out.push(`${n}: ${fmtNum(q)} ${u}`) }
+      if (k) out.push(kohdat.get(k).label)
+      for (const r of [...kohdat.get(k).rows].sort((a, b) => byName(a[0], b[0]))) out.push(line(r))
+    }
+    // Yhteensä: samat nimikkeet kaikista kohdista yhteen (vain kun kohtia on useampi)
+    if (ks.length > 1) {
+      out.push('', 'Yhteensä')
+      for (const r of [...totals].sort((a, b) => byName(a[0], b[0]))) out.push(line(r))
     }
     if (mats.size) {
       out.push('', 'Materiaalit')
