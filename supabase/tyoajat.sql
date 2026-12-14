@@ -300,3 +300,10 @@ alter table public.wl_sites add column if not exists km_rate       numeric;  -- 
 alter table public.wl_sites add column if not exists multiplier    numeric;  -- urakka TES-hinta × kerroin
 alter table public.wl_sites add column if not exists km_billable   boolean;  -- laskutetaanko km:t
 alter table public.wl_sites add column if not exists bill_per_diem boolean;  -- laskutetaanko päivärahat
+
+-- ---------------------------------------------------------------------------
+-- 2026-12: useampi auto. vehicle = null on pääauto (Asetukset → Autot, ensimmäinen),
+-- muuten toisen auton rekisterinumero. Mittarilukemat ja UKKO-matkalasku autoittain.
+-- ---------------------------------------------------------------------------
+alter table public.wl_trips add column if not exists vehicle text;
+alter table public.work_entries add column if not exists vehicle text;
