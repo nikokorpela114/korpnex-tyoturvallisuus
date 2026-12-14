@@ -26,6 +26,8 @@
 // Asiakkaat & työmaat (WorkRegistry.jsx): työmaan valinta täyttää asiakkaan,
 // hinnat, km:t ja ALV-käsittelyn. Työaika alku–loppu → tunnit 15 min tarkkuudella,
 // ruokatauko napista; lähtö/paluu kotiin → päivärahaehdotus.
+// Autot (Asetukset → Autot): kirjauksella ja ajolla vehicle = null (pääauto) tai toisen
+// auton rekisterinumero. Mittarilukemat autoittain, UKKO-matkalasku tehdään autokohtaisesti.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { sb } from './supabaseClient.js'
 import {
@@ -38,11 +40,12 @@ import {
   calcHours, suggestPerDiem, isOpenTrip, fmtTime, fmtDuration, clientInfoLines, VAT_MODE_LABELS,
   periodRange, shiftPeriod, periodLabel, periodKey, PERIOD_LABELS, customRange, customAnchor, daysBetween, addDays,
   isBillable, billingState, BILLING_LABELS, workHours, dayTravel,
+  vehicleKey, vehicleReg, standaloneTrips,
 } from './worklog.js'
 import { downloadWorkbook } from './worklogXlsx.js'
 import WorkRegistry, { ClientModal, SiteModal, siteRates } from './WorkRegistry.jsx'
 import { downloadUkkoTravelClaim } from './ukkoMatkalasku.js'
-import DriveLog, { TripModal, OpenTripBanner } from './DriveLog.jsx'
+import DriveLog, { TripModal, OpenTripBanner, VehiclePicker } from './DriveLog.jsx'
 import { DayStartModal, DayPanel, DAYFLOW_CSS } from './DayFlow.jsx'
 import WorkSummary, { SUMMARY_CSS } from './WorkSummary.jsx'
 import { flushOutbox, pendingCount, applyPending, saveLiveCache, loadLiveCache, isRetryable, realId } from './dayOutbox.js'
@@ -142,7 +145,7 @@ export default function WorkLog({ showToast }) {
   const openDayRef = useRef(new URLSearchParams(window.location.search).has('paiva'))
   const [trips, setTrips] = useState([])
   const [openTrip, setOpenTrip] = useState(null)
-  const [lastOdo, setLastOdo] = useState(null)
+  const [lastOdo, setLastOdo] = useState({}) // viimeisin mittarilukema autoittain { '': pääauto, rekkari: muu auto }
   const [tripModal, setTripModal] = useState(null) // { mode, trip }
 
   const load = useCallback(async () => {
@@ -161,7 +164,8 @@ export default function WorkLog({ showToast }) {
       sb.from('wl_trips').select('*').eq('archived', false).gte('trip_date', from).lte('trip_date', to).order('trip_date').order('start_time'),
       sb.from('wl_trips').select('*').eq('archived', false).not('odo_start', 'is', null).is('odo_end', null).is('end_time', null)
         .is('entry_id', null).order('trip_date', { ascending: false }).limit(1),
-      sb.from('wl_trips').select('odo_start, odo_end, km').eq('archived', false).not('odo_start', 'is', null).order('odo_start', { ascending: false }).limit(10),
+      sb.from('wl_trips').select('odo_start, odo_end, km, vehicle').eq('archived', false).not('odo_start', 'is', null)
+        .order('trip_date', { ascending: false }).order('start_time', { ascending: false }).limit(60),
       sb.from('work_entries').select('*').eq('archived', false).eq('status', 'kaynnissa').order('id'),
       sb.from('work_entries').select('*').eq('archived', false).is('invoiced_at', null)
         .order('work_date').order('id').limit(1000),
@@ -202,8 +206,14 @@ export default function WorkLog({ showToast }) {
     const open = ot.error ? null : (ot.data?.[0] || null)
     setOpenTrip(open)
     // Viimeisin tunnettu mittarilukema: loppulukema, tai alkulukema + km jos ajo kirjattiin pelkillä km:illä
-    const odoReadings = (lo.error ? [] : (lo.data || [])).map(t => t.odo_end ?? (num(t.km) > 0 ? t.odo_start + Math.round(num(t.km)) : t.odo_start))
-    setLastOdo(odoReadings.length ? Math.max(...odoReadings) : null)
+    // Autoittain, koska autojen mittarit ovat eri lukemissa
+    const odoBy = {}
+    for (const t of (lo.error ? [] : (lo.data || []))) {
+      const v = vehicleKey(t)
+      const reading = t.odo_end ?? (num(t.km) > 0 ? t.odo_start + Math.round(num(t.km)) : t.odo_start)
+      if (odoBy[v] == null || reading > odoBy[v]) odoBy[v] = reading
+    }
+    setLastOdo(odoBy)
     const regClients = c.error ? [] : (c.data || [])
     const regSites = st.error ? [] : (st.data || [])
     if (!c.error) setClients(regClients)
@@ -297,6 +307,21 @@ export default function WorkLog({ showToast }) {
       return persistSettings({ ...prev, yearRates: { ...(prev.yearRates || {}), [year]: { ...table[year], [key]: num(value) } } })
     })
   }
+  // Autot: settings.vehicles [{ reg, name }], ensimmäinen = pääauto (settings.vehicle pidetään samana)
+  const rawVehicles = s => (s.vehicles && s.vehicles.length ? s.vehicles : [{ reg: s.vehicle || '', name: '' }])
+  function saveVehicles(fn) {
+    setSettings(prev => {
+      const vs = fn(rawVehicles(prev).map(v => ({ ...v })))
+      return persistSettings({ ...prev, vehicles: vs, vehicle: String(vs[0]?.reg || '').trim().toUpperCase() })
+    })
+  }
+  const updateVehicle = (i, k, val) => saveVehicles(vs => { vs[i] = { ...vs[i], [k]: k === 'reg' ? String(val || '').trim().toUpperCase() : String(val || '').trim() }; return vs })
+  const addVehicle = () => saveVehicles(vs => [...vs, { reg: '', name: '' }])
+  function removeVehicle(i) {
+    if (!window.confirm('Poistetaanko auto listalta? Sillä ajetut ajot säilyvät.')) return
+    setSettingsRev(r => r + 1)
+    saveVehicles(vs => vs.filter((_, j) => j !== i))
+  }
   function addRateYear() {
     setSettingsRev(r => r + 1)
     setSettings(prev => {
@@ -366,6 +391,7 @@ export default function WorkLog({ showToast }) {
       end_time: hhmm(base?.end_time ?? last?.end_time),
       break_minutes: base?.break_minutes ?? 0,
       depart_time: hhmm(base?.depart_time),
+      vehicle: base?.vehicle ?? null,
       return_time: hhmm(base?.return_time),
       materials: (base?.materials || []).map(m => ({ nimi: m.nimi, yksikko: m.yksikko, maara: '' })),
       notes: '',
@@ -507,6 +533,7 @@ export default function WorkLog({ showToast }) {
       break_minutes: Number(d.break_minutes) || 0,
       depart_time: d.depart_time || null,
       return_time: d.return_time || null,
+      vehicle: d.vehicle || null,
       notes: d.notes.trim() || null,
       invoiced_at: d.invoiced_at || null,
       // Uudet sarakkeet vain kun niillä on merkitystä, jotta tallennus toimii myös
@@ -567,6 +594,10 @@ export default function WorkLog({ showToast }) {
     const saved = res.data?.[0]
     if (saved && !draft.id && draft._tripId) {
       await sb.from('wl_trips').update({ entry_id: saved.id }).eq('id', draft._tripId)
+    }
+    // Liitetyn ajon auto pysyy samana kuin työpäivän auto
+    if (saved && draft.id) {
+      await sb.from('wl_trips').update({ vehicle: saved.vehicle || null }).eq('entry_id', saved.id).eq('archived', false)
     }
     // Liitetyn ajon km pysyy samana kuin työpäivän km (tarkistuksessa korjattu jako)
     if (saved && draft._finalize) {
@@ -636,7 +667,18 @@ export default function WorkLog({ showToast }) {
     showToast('↩ Laskutus peruttu'); load()
   }
 
-  async function downloadUkko() {
+  // Jakson ajoissa käytetyt autot (pääauto ensin). UKKO-pohjaan mahtuu yksi rekisterinumero,
+  // joten usealla autolla tehdään oma matkalasku kullekin. Päivärahat ovat ensimmäisellä.
+  const usedVehicles = useMemo(() => {
+    const s = new Set()
+    for (const e of entries) if (num(e.km) > 0) s.add(vehicleKey(e))
+    for (const t of standaloneTrips(trips)) s.add(vehicleKey(t))
+    const list = [...s].sort((a, b) => (a ? 1 : 0) - (b ? 1 : 0) || a.localeCompare(b))
+    return list.length ? list : ['']
+  }, [entries, trips])
+  const multiCar = usedVehicles.length > 1
+
+  async function downloadUkko(vKey = usedVehicles[0]) {
     if (!settings.travelName || !settings.homeAddress) {
       changeTab('asetukset')
       showToast('⚠ Täytä ensin matkalaskun tiedot: nimi ja kotiosoite')
@@ -645,7 +687,14 @@ export default function WorkLog({ showToast }) {
     }
     setExporting(true)
     try {
-      await downloadUkkoTravelClaim(entries, sites, { name: settings.travelName, homeAddress: settings.homeAddress, vehicle: settings.vehicle }, settings, periodKey(mode, pAnchor), trips)
+      const reg = vehicleReg(vKey, settings)
+      const pdKey = usedVehicles[0]
+      const ents = multiCar
+        ? entries.map(e => ({ ...e, km: vehicleKey(e) === vKey ? e.km : 0, per_diem: vKey === pdKey ? e.per_diem : 'ei' }))
+        : entries
+      const trs = multiCar ? trips.filter(t => vehicleKey(t) === vKey) : trips
+      const key = periodKey(mode, pAnchor) + (multiCar && reg ? `-${reg}` : '')
+      await downloadUkkoTravelClaim(ents, sites, { name: settings.travelName, homeAddress: settings.homeAddress, vehicle: reg }, settings, key, trs)
       showToast('✓ UKKO-matkalasku ladattu')
     } catch (e) {
       console.error('ukko travel claim failed:', e)
@@ -841,7 +890,9 @@ export default function WorkLog({ showToast }) {
             <div className="kx-main-sub">UKKO:n matkalaskupohja täytettynä ja koko jakson Excel-raportti</div>
           </div>
           <div className="kx-wl-actions">
-            <button className="kx-btn-primary kx-btn-sm" onClick={downloadUkko} disabled={exporting}>⬇ UKKO-matkalasku</button>
+            {usedVehicles.map((k, i) => (
+              <button key={k || 'main'} className={`${i === 0 ? 'kx-btn-primary' : 'kx-btn-ghost'} kx-btn-sm`} onClick={() => downloadUkko(k)} disabled={exporting}>⬇ UKKO-matkalasku{multiCar ? ` ${vehicleReg(k, settings)}` : ''}</button>
+            ))}
             <button className="kx-btn-ghost kx-btn-sm" onClick={downloadExcel} disabled={exporting}>⬇ Excel-raportti</button>
           </div>
         </div>
@@ -989,10 +1040,13 @@ export default function WorkLog({ showToast }) {
             <div>
               <div className="kx-card-title" style={{ margin: 0 }}>Oma matkalasku</div>
               <div className="kx-main-sub">Korpnex maksaa sinulle verovapaasti: {fmtNum(claim.km)} km = {fmtEur(claim.kmEur)}, päivärahat {fmtEur(claim.pdEur)}</div>
+              {multiCar && <div className="kx-wl-period">Jaksolla on ajettu {usedVehicles.length} autolla: UKKO-matkalasku tehdään kullekin autolle erikseen. Päivärahat ovat {vehicleReg(usedVehicles[0], settings)} matkalaskulla.</div>}
             </div>
             <div className="kx-wl-actions">
               <div className="kx-wl-big">{fmtEur(claim.total)}</div>
-              <button className="kx-btn-primary kx-btn-sm" onClick={downloadUkko} disabled={exporting}>{exporting ? 'Tehdään…' : '⬇ UKKO-matkalasku'}</button>
+              {usedVehicles.map((k, i) => (
+                <button key={k || 'main'} className={`${i === 0 ? 'kx-btn-primary' : 'kx-btn-ghost'} kx-btn-sm`} onClick={() => downloadUkko(k)} disabled={exporting}>{exporting ? 'Tehdään…' : `⬇ UKKO-matkalasku${multiCar ? ` ${vehicleReg(k, settings)}` : ''}`}</button>
+              ))}
               <button className="kx-btn-ghost kx-btn-sm" onClick={async () => showToast(await copyText(travelClaimText(claim, settings)) ? '✓ Matkalasku kopioitu' : '⚠ Kopiointi ei onnistunut')}>📋 Kopioi</button>
             </div>
           </div>
@@ -1177,7 +1231,6 @@ export default function WorkLog({ showToast }) {
             {[
               ['invoiceTitle', 'Laskun otsikon alku (UKKO)', 'esim. Kiireapu'],
               ['travelName', 'Nimi', 'Etunimi Sukunimi'],
-              ['vehicle', 'Auton rekisterinumero', 'ABC-123'],
               ['homeAddress', 'Kotiosoite (reitin alku ja loppu)', 'Katu 1, 60100 Seinäjoki'],
             ].map(([k, label, ph]) => (
               <label key={k} className={`kx-wl-field${k === 'homeAddress' ? ' kx-wl-wide' : ''}`}>
@@ -1185,6 +1238,20 @@ export default function WorkLog({ showToast }) {
                 <input className="kx-input" placeholder={ph} defaultValue={settings[k]} onBlur={e => updateTextSetting(k, e.target.value)} />
               </label>
             ))}
+            <div className="kx-wl-section-title" style={{ gridColumn: '1 / -1', marginTop: 8 }}>Autot</div>
+            {rawVehicles(settings).map((v, i) => (
+              <div key={i} className="kx-wl-vehrow kx-wl-wide">
+                <label className="kx-wl-field"><span>{i === 0 ? 'Pääauto, rekisterinumero' : `Auto ${i + 1}, rekisterinumero`}</span>
+                  <input className="kx-input" placeholder="ABC-123" defaultValue={v.reg} onBlur={e => updateVehicle(i, 'reg', e.target.value)} /></label>
+                <label className="kx-wl-field"><span>Nimi (vapaaehtoinen)</span>
+                  <input className="kx-input" placeholder={i === 0 ? 'esim. Oma auto' : 'esim. Volvo'} defaultValue={v.name} onBlur={e => updateVehicle(i, 'name', e.target.value)} /></label>
+                {i > 0 ? <button className="kx-icon-btn" aria-label="Poista auto" onClick={() => removeVehicle(i)}>✕</button> : <span />}
+              </div>
+            ))}
+            <div className="kx-wl-wide">
+              <button className="kx-btn-ghost kx-btn-sm" onClick={addVehicle}>＋ Lisää auto</button>
+            </div>
+            <div className="kx-hint kx-wl-wide" style={{ marginTop: 0 }}>Kun autoja on useampi, auto valitaan päivän alussa ja ajoissa. Mittarilukemat ja yksityisajot lasketaan autokohtaisesti, ja UKKO-matkalasku tehdään kullekin autolle erikseen.</div>
             <div className="kx-hint" style={{ gridColumn: '1 / -1' }}>Oletushinnat koskevat uusia merkintöjä, vanhat merkinnät pitävät omat hintansa. Korvaukset lasketaan aina päivän oman vuoden määrillä, joten vanhat matkalaskut eivät muutu. Asetukset tallentuvat tiliisi ja ovat samat puhelimella ja koneella.</div>
           </div>
         )}
@@ -1438,6 +1505,7 @@ export default function WorkLog({ showToast }) {
                 <span>Km omalla autolla (meno-paluu, 0 = toisen kyyti)</span>
                 <input className="kx-input" inputMode="decimal" placeholder="0" value={draft.km} onChange={e => setD('km', e.target.value)} />
               </label>
+              {num(draft.km) > 0 && <VehiclePicker settings={settings} value={vehicleKey(draft)} onChange={v => setD('vehicle', v || null)} />}
               <label className="kx-wl-field">
                 <span>Km-hinta asiakkaalle €</span>
                 <input className="kx-input" inputMode="decimal" value={draft.km_rate} disabled={!draft.km_billable} onChange={e => setD('km_rate', e.target.value)} />
@@ -1640,6 +1708,7 @@ export const WORKLOG_CSS = DAYFLOW_CSS + SUMMARY_CSS + `
   .kx-wl-tabbar button { position: relative; }
   .kx-wl-tabbadge { position: absolute; top: 1px; left: 50%; margin-left: 9px; font-size: 10px; min-width: 16px; padding: 0 5px; line-height: 15px; }
 }
+.kx-wl-vehrow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 28px; gap: 8px 10px; align-items: end; }
 .kx-wl-periodseg { flex: 0 0 auto; min-width: 420px; }
 .kx-wl-customrange { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .kx-wl-customrange input[type="date"] { width: 150px; min-width: 0; }
