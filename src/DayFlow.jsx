@@ -13,6 +13,8 @@
 // Napit toimivat myös ilman verkkoa: muutokset jonoon puhelimeen (dayOutbox.js),
 // ja ne lähtevät automaattisesti, kun yhteys palaa.
 // Matka-aikaa ei laskuteta (näkyy vain tunneissa tiedoksi).
+// Useampi auto: päivän alussa valitaan auto (vehicle, null = pääauto); sama auto
+// jatkuu työmaan vaihdossa, ja mittarilukema ehdotetaan sen auton viimeisestä lukemasta.
 import React, { useEffect, useState } from 'react'
 import { exec, tmpId } from './dayOutbox.js'
 import {
@@ -20,6 +22,7 @@ import {
   TES_NIMIKKEET, findNimike, unitPrice, UNITS, MATERIAL_UNITS,
 } from './worklog.js'
 import { siteRates } from './WorkRegistry.jsx'
+import { VehiclePicker } from './DriveLog.jsx'
 
 const MATERIAL_SUGGESTIONS = ['Silikoni', 'Elastinen saumausmassa', 'Akryylimassa', 'Pohjanauha', 'Primer', 'Puhdistusaine', 'Maalarinteippi']
 
@@ -123,14 +126,19 @@ function Modal({ title, children, actions, onClose, busy }) {
 }
 
 // --- Päivän aloitus -----------------------------------------------------------
-export function DayStartModal({ sites, clients, settings, lastOdo, lastSiteId, makeEntryRow, onClose, onStarted, showToast }) {
+// lastOdo: viimeisin mittarilukema autoittain { '': pääauto, 'ABC-123': toinen auto }
+export function DayStartModal({ sites, clients, settings, lastOdo: lastOdoBy, lastSiteId, makeEntryRow, onClose, onStarted, showToast }) {
   const firstSite = sites.find(s => s.id === lastSiteId && !s.archived) || sites.find(s => !s.archived)
+  const odoOf = v => (lastOdoBy?.[v] != null ? String(lastOdoBy[v]) : '')
   const [d, setD] = useState(() => ({
     site_id: firstSite ? String(firstSite.id) : '__free', client_name: '', site: '',
-    car: true, odo: lastOdo != null ? String(lastOdo) : '', time: nowTime(), atSite: false,
+    car: true, vehicle: '', odo: odoOf(''), time: nowTime(), atSite: false,
   }))
   const [busy, setBusy] = useState(false)
   const set = (k, v) => setD(x => ({ ...x, [k]: v }))
+  // Auton vaihto vaihtaa ehdotetun lukeman, ellei lukemaa ole kirjoitettu käsin
+  const setVehicle = v => setD(x => ({ ...x, vehicle: v, odo: x.odo === odoOf(x.vehicle) ? odoOf(v) : x.odo }))
+  const lastOdo = lastOdoBy?.[d.vehicle] ?? null
   const odo = intOrNull(d.odo)
 
   async function start() {
@@ -140,7 +148,7 @@ export function DayStartModal({ sites, clients, settings, lastOdo, lastSiteId, m
     const date = nowDate()
     setBusy(true)
     const entry = {
-      ...r.row, work_date: date, status: 'kaynnissa', live: { car: d.car },
+      ...r.row, work_date: date, status: 'kaynnissa', live: { car: d.car }, vehicle: d.car ? (d.vehicle || null) : null,
       depart_time: d.time, start_time: d.atSite ? d.time : null, end_time: null, return_time: null,
       break_minutes: 0, hours: 0, km: 0, per_diem: 'ei', invoiced_at: null,
     }
@@ -150,7 +158,7 @@ export function DayStartModal({ sites, clients, settings, lastOdo, lastSiteId, m
       const home = (settings.homeAddress || '').trim() || 'Koti'
       const dest = siteAddr(sites, entry)
       ops.push({ table: 'wl_trips', action: 'insert', tmp: tmpId(), row: {
-        trip_date: date, start_time: d.time, odo_start: odo, site_id: entry.site_id || null,
+        trip_date: date, start_time: d.time, odo_start: odo, site_id: entry.site_id || null, vehicle: entry.vehicle,
         client_name: entry.client_name, purpose: purposeOf(entry), route: dest ? [home, dest].join(SEP) : null, entry_id: eid,
       } })
     }
@@ -174,6 +182,7 @@ export function DayStartModal({ sites, clients, settings, lastOdo, lastSiteId, m
         <button role="radio" aria-checked={!d.car} className={!d.car ? 'active' : ''} onClick={() => set('car', false)}>Kyydillä / muu</button>
       </div>
       <div className="kx-wl-grid">
+        {d.car && <VehiclePicker settings={settings} value={d.vehicle} onChange={setVehicle} />}
         <label className="kx-wl-field"><span>{d.atSite ? 'Työt alkoivat' : 'Lähtöaika'}</span>
           <input className="kx-input" type="time" step="300" value={d.time} onChange={e => set('time', e.target.value)} /></label>
         {d.car && (
@@ -213,7 +222,7 @@ function SwitchModal({ live, sites, clients, makeEntryRow, onClose, onDone, show
     const ops = []
     if (retarget) {
       // Kohteen vaihto ei saa nollata jo kirjattuja määriä tai materiaaleja
-      const { work_date, depart_time, start_time, lines, materials, ...fields } = r.row // eslint-disable-line no-unused-vars
+      const { work_date, depart_time, start_time, lines, materials, vehicle, ...fields } = r.row // eslint-disable-line no-unused-vars
       ops.push({ table: 'work_entries', action: 'update', match: { id: cur.id }, fields: { ...fields, status: 'kaynnissa', hours: 0, km: 0, per_diem: 'ei' } })
       if (curTrip) ops.push({ table: 'wl_trips', action: 'update', match: { id: curTrip.id }, fields: { site_id: fields.site_id || null, client_name: fields.client_name, purpose: purposeOf(fields) } })
     } else {
@@ -232,14 +241,14 @@ function SwitchModal({ live, sites, clients, makeEntryRow, onClose, onDone, show
       const first = live.entries[0]
       const eid = tmpId()
       const row = {
-        ...r.row, work_date: cur.work_date, status: 'kaynnissa', live: { car },
+        ...r.row, work_date: cur.work_date, status: 'kaynnissa', live: { car }, vehicle: car ? (first.vehicle || null) : null,
         depart_time: hhmm(first.depart_time) || null, start_time: null, end_time: null, return_time: null,
         break_minutes: 0, hours: 0, km: 0, per_diem: 'ei', invoiced_at: null,
       }
       ops.push({ table: 'work_entries', action: 'insert', tmp: eid, row })
       if (car) {
         ops.push({ table: 'wl_trips', action: 'insert', tmp: tmpId(), row: {
-          trip_date: cur.work_date, start_time: d.time, odo_start: odo, site_id: row.site_id || null,
+          trip_date: cur.work_date, start_time: d.time, odo_start: odo, site_id: row.site_id || null, vehicle: row.vehicle,
           client_name: row.client_name, purpose: purposeOf(row), entry_id: eid,
         } })
       }
