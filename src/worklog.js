@@ -654,10 +654,10 @@ export function ukkoText(entries, settings = DEFAULT_SETTINGS) {
   }
   return out.join('\n')
 }
-// Viesti tilaajan ryhmään: työmaittain, kohdittain, määrät ilman hintoja.
-// Sama kohta kirjoitettuna hieman eri tavoin ("Enso 1-kerros" / "Enso, 1-kerros")
-// yhdistyy, ja kun kohtia on useampi, loppuun tulee Yhteensä-osio, jossa samat
-// nimikkeet (esim. kaikki 0…5 mm) on laskettu yhteen.
+// Viesti tilaajan ryhmään: työmaittain yhteenveto ilman hintoja. Ensin kohdat
+// (sijainnit) yhdellä rivillä, sitten kokonaismäärät: samat nimikkeet (esim. kaikki
+// 0…5 mm) lasketaan yhteen kohdista ja päivistä riippumatta. Sama kohta hieman eri
+// tavoin kirjoitettuna ("Enso 1-kerros" / "Enso, 1-kerros") näkyy kerran.
 const kohtaKey = s => String(s || '').toLowerCase().replace(/[.,;:]/g, ' ').replace(/\s+/g, ' ').trim()
 const byName = (a, b) => a.localeCompare(b, 'fi', { numeric: true })
 export function groupMessageText(entries) {
@@ -702,16 +702,11 @@ export function groupMessageText(entries) {
         cur.qty = round2(cur.qty + q); mats.set(key, cur)
       }
     }
-    const ks = [...kohdat.keys()].sort((a, b) => (a ? 1 : 0) - (b ? 1 : 0)) // ilman kohtaa ensin
+    const places = [...kohdat.keys()].filter(Boolean).map(k => kohdat.get(k).label)
     const line = ([key, q]) => { const [n, u] = key.split('|'); return `${n}: ${fmtNum(q)} ${u}` }
-    for (const k of ks) {
+    if (places.length) out.push('', `Kohdat: ${places.join(' · ')}`)
+    if (totals.size) {
       out.push('')
-      if (k) out.push(kohdat.get(k).label)
-      for (const r of [...kohdat.get(k).rows].sort((a, b) => byName(a[0], b[0]))) out.push(line(r))
-    }
-    // Yhteensä: samat nimikkeet kaikista kohdista yhteen (vain kun kohtia on useampi)
-    if (ks.length > 1) {
-      out.push('', 'Yhteensä')
       for (const r of [...totals].sort((a, b) => byName(a[0], b[0]))) out.push(line(r))
     }
     if (mats.size) {
