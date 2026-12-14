@@ -28,7 +28,8 @@ export const DEFAULT_SETTINGS = {
   invoiceTitle: 'Kiireapu', // UKKO-laskun otsikon alku: "Kiireapu Kauhajoki 3.11 & 6.11.2026"
   travelName: '',
   homeAddress: '',
-  vehicle: '',
+  vehicle: '',          // pääauton rekisterinumero (vanha kenttä, = vehicles[0].reg)
+  vehicles: [],         // autot [{ reg, name }], ensimmäinen = pääauto
 }
 
 const SETTINGS_KEY = 'korpnex_tt_worklog_settings_v1'
@@ -746,6 +747,28 @@ export function materialUsageText(rows) {
   return out.join('\n')
 }
 
+// --- Autot -------------------------------------------------------------------
+// settings.vehicles = [{ reg, name }], ensimmäinen on pääauto. Kirjauksen ja ajon
+// vehicle = null tarkoittaa pääautoa (myös kaikki vanhat kirjaukset), muuten toisen
+// auton rekisterinumero. Mittarilukemat, yksityisajot ja UKKO-matkalasku ovat autokohtaisia.
+export function vehicleList(settings) {
+  const list = (settings?.vehicles || [])
+    .map(v => ({ reg: String(v?.reg || '').trim().toUpperCase(), name: String(v?.name || '').trim() }))
+    .filter(v => v.reg)
+  if (!list.length && String(settings?.vehicle || '').trim()) list.push({ reg: String(settings.vehicle).trim().toUpperCase(), name: '' })
+  return list
+}
+// Valinnat: key '' = pääauto, muuten rekisterinumero
+export function vehicleChoices(settings) {
+  return vehicleList(settings).map((v, i) => ({ key: i === 0 ? '' : v.reg, reg: v.reg, label: v.name ? `${v.name} · ${v.reg}` : v.reg }))
+}
+export const vehicleKey = x => String(x?.vehicle || '').trim().toUpperCase()
+export const vehicleReg = (key, settings) => key || vehicleList(settings)[0]?.reg || ''
+export function vehicleName(key, settings) {
+  const c = vehicleChoices(settings).find(v => v.key === key)
+  return c ? c.label : (key || 'Oma auto')
+}
+
 // Oma matkalasku: päivä kerrallaan, kaikilta asiakkailta
 // --- Ajopäiväkirja ------------------------------------------------------------
 // Erillinen ajo = valmis ajo, jota ei ole liitetty työpäivään (esim. tarvikeostokset).
@@ -761,7 +784,7 @@ export function tripRoute(homeAddress, site, fallback) {
   return dest ? `${home} – ${dest} – ${home}` : ''
 }
 // Yhdistetty ajopäiväkirja: työpäivät km:llä + erilliset ajot + käynnissä oleva ajo.
-// Peräkkäisten mittarilukemien väli näytetään yksityisajona (ei korvauksiin).
+// Saman auton peräkkäisten mittarilukemien väli näytetään yksityisajona (ei korvauksiin).
 export function buildDriveLog(entries, trips, sites, homeAddress) {
   const siteById = id => sites.find(x => x.id === id)
   const byEntry = new Map(trips.filter(t => t.entry_id && !t.archived).map(t => [t.entry_id, t]))
@@ -777,7 +800,7 @@ export function buildDriveLog(entries, trips, sites, homeAddress) {
       purpose: t?.purpose || `Työkeikka: ${e.client_name}${e.site ? `, ${e.site}` : ''}`,
       odoStart: t?.odo_start ?? null, odoEnd: t?.odo_end ?? null,
       km: num(e.km) || num(t?.km), source: 'tyopaiva', entryId: e.id, tripId: t?.id || null,
-      open: !!t && isOpenTrip(t),
+      open: !!t && isOpenTrip(t), vehicle: vehicleKey(t) || vehicleKey(e),
     })
   }
   for (const t of trips) {
@@ -786,15 +809,16 @@ export function buildDriveLog(entries, trips, sites, homeAddress) {
       date: t.trip_date, start: t.start_time || '', end: t.end_time || '',
       route: t.route || '', purpose: t.purpose || '', odoStart: t.odo_start ?? null, odoEnd: t.odo_end ?? null,
       km: num(t.km), source: 'ajo', entryId: t.entry_id || null, tripId: t.id,
-      open: isOpenTrip(t),
+      open: isOpenTrip(t), vehicle: vehicleKey(t),
     })
   }
   rows.sort((a, b) => a.date.localeCompare(b.date) || String(a.start).localeCompare(String(b.start)) || (a.odoStart ?? 0) - (b.odoStart ?? 0))
-  // Yksityisajo kahden lukemallisen työajon välissä
-  let prevEnd = null
+  // Yksityisajo saman auton kahden lukemallisen työajon välissä
+  const prevEnd = new Map()
   for (const r of rows) {
-    if (r.odoStart != null && prevEnd != null && r.odoStart > prevEnd) r.privateBefore = r.odoStart - prevEnd
-    if (r.odoEnd != null) prevEnd = r.odoEnd
+    const p = prevEnd.get(r.vehicle)
+    if (r.odoStart != null && p != null && r.odoStart > p) r.privateBefore = r.odoStart - p
+    if (r.odoEnd != null) prevEnd.set(r.vehicle, r.odoEnd)
   }
   const businessKm = round2(rows.filter(r => !r.open).reduce((s, r) => s + r.km, 0))
   const privateKm = rows.reduce((s, r) => s + (r.privateBefore || 0), 0)

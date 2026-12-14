@@ -6,9 +6,11 @@
 // työpäivän km:t (ja lähtö/paluuajat, jos tyhjiä) päivittyvät. Muuten ajo jää
 // erilliseksi ajoksi ja menee suoraan omaan matkalaskuun. Peräkkäisten
 // lukemien väli näytetään yksityisajona, joka ei kuulu korvauksiin.
+// Autoja voi olla useita (Asetukset → Autot): ajolle valitaan auto, ja mittarilukemat
+// sekä yksityisajot lasketaan autokohtaisesti. vehicle = null on pääauto.
 import React, { useState } from 'react'
 import { sb } from './supabaseClient.js'
-import { num, fmtNum, fmtDate, fmtTime, fmtEur, round2, buildDriveLog, yearRates } from './worklog.js'
+import { num, fmtNum, fmtDate, fmtTime, fmtEur, round2, buildDriveLog, yearRates, vehicleChoices, vehicleKey, vehicleName } from './worklog.js'
 
 const pad = n => String(n).padStart(2, '0')
 const nowDate = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
@@ -27,7 +29,7 @@ async function linkTripToEntry(trip) {
   const free = ents.filter(e => !(taken || []).some(t => t.entry_id === e.id))
   const target = free.find(e => trip.site_id && e.site_id === trip.site_id) || (free.length === 1 ? free[0] : null)
   if (!target) return null
-  const upd = { km: num(trip.km) }
+  const upd = { km: num(trip.km), vehicle: trip.vehicle || null }
   if (!target.depart_time && trip.start_time) upd.depart_time = trip.start_time
   if (!target.return_time && trip.end_time) upd.return_time = trip.end_time
   await sb.from('work_entries').update(upd).eq('id', target.id)
@@ -50,11 +52,26 @@ const composeRoute = (from, dest, roundTrip) => {
 }
 const siteAddr = s => (s?.address || s?.name || '').trim()
 
+// Auton valinta (näkyy vain, kun autoja on useampi)
+export function VehiclePicker({ settings, value, onChange }) {
+  const choices = vehicleChoices(settings)
+  if (choices.length < 2) return null
+  return (
+    <div className="kx-wl-seg kx-wl-wide" role="radiogroup" aria-label="Auto">
+      {choices.map(v => (
+        <button key={v.key || 'main'} type="button" role="radio" aria-checked={value === v.key} className={value === v.key ? 'active' : ''} onClick={() => onChange(v.key)}>🚗 {v.label}</button>
+      ))}
+    </div>
+  )
+}
+
 // --- Ajon aloitus / lopetus / muokkaus ----------------------------------------
-export function TripModal({ mode, trip, sites, clients, settings, lastOdo, onClose, onSaved, showToast }) {
+// lastOdo: viimeisin mittarilukema autoittain { '': pääauto, 'ABC-123': toinen auto }
+export function TripModal({ mode, trip, sites, clients, settings, lastOdo: lastOdoBy, onClose, onSaved, showToast }) {
   // mode: 'start' | 'end' | 'edit' | 'new' (jälkikäteen)
   const activeSites = sites.filter(s => !s.archived)
   const [d, setD] = useState(() => ({
+    vehicle: vehicleKey(trip),
     trip_date: trip?.trip_date || nowDate(),
     start_time: hhmm(trip?.start_time) || (mode === 'start' ? nowTime() : ''),
     end_time: hhmm(trip?.end_time) || (mode === 'end' ? nowTime() : ''),
@@ -91,6 +108,7 @@ export function TripModal({ mode, trip, sites, clients, settings, lastOdo, onClo
     if (v === '__custom') setD(x => ({ ...x, destChoice: '__custom', dest: '' }))
     else setD(x => ({ ...x, destChoice: v, dest: v }))
   }
+  const lastOdo = lastOdoBy?.[d.vehicle] ?? null
   const s0 = intOrNull(d.odo_start), s1 = intOrNull(d.odo_end)
   const odoKm = s0 != null && s1 != null ? s1 - s0 : null
   const showEnd = mode !== 'start'
@@ -115,6 +133,7 @@ export function TripModal({ mode, trip, sites, clients, settings, lastOdo, onClo
       client_name: client?.name || trip?.client_name || null,
       purpose: (d.purpose || autoPurpose).trim() || null,
       route: route || null,
+      vehicle: d.vehicle || null,
     }
     setSaving(true)
     const res = trip?.id
@@ -125,7 +144,7 @@ export function TripModal({ mode, trip, sites, clients, settings, lastOdo, onClo
     let linked = saved?.entry_id || null
     // Valmis ajo: liitetään työpäivään tai päivitetään liitetyn työpäivän km:t
     if (saved && (saved.odo_end != null || (saved.odo_start == null && num(saved.km) > 0))) {
-      if (saved.entry_id) await sb.from('work_entries').update({ km: num(saved.km) }).eq('id', saved.entry_id)
+      if (saved.entry_id) await sb.from('work_entries').update({ km: num(saved.km), vehicle: saved.vehicle || null }).eq('id', saved.entry_id)
       else linked = await linkTripToEntry(saved)
     }
     setSaving(false)
@@ -159,6 +178,7 @@ export function TripModal({ mode, trip, sites, clients, settings, lastOdo, onClo
         )}
 
         <div className="kx-wl-grid">
+          {mode !== 'end' && <VehiclePicker settings={settings} value={d.vehicle} onChange={v => set('vehicle', v)} />}
           {mode !== 'end' && <>
             <label className="kx-wl-field"><span>Päivä</span>
               <input className="kx-input" type="date" value={d.trip_date} onChange={e => set('trip_date', e.target.value)} /></label>
@@ -251,6 +271,7 @@ export function OpenTripBanner({ trip, onEnd }) {
 // --- Ajot-välilehti -----------------------------------------------------------
 export default function DriveLog({ entries, trips, sites, settings, onEditTrip, onNewTrip, onStartTrip, openTrip, onExcel, exporting }) {
   const log = buildDriveLog(entries, trips, sites, settings.homeAddress)
+  const multiCar = vehicleChoices(settings).length > 1 || log.rows.some(r => r.vehicle)
   // Km-korvaus kunkin ajon vuoden määrällä
   const eur = round2(log.rows.filter(r => !r.open).reduce((s, r) => s + r.km * num(yearRates(settings, r.date).ownKmRate), 0))
   return (
@@ -287,6 +308,7 @@ export default function DriveLog({ entries, trips, sites, settings, onEditTrip, 
                       <div className="kx-wl-row-title">{r.purpose || 'Työajo'}</div>
                       <div className="kx-wl-row-sub">
                         <span className={`kx-wl-kind ${r.source === 'ajo' ? 'kx-wl-kind-urakka' : ''}`}>{r.open ? 'Käynnissä' : r.source === 'ajo' ? 'Erillinen ajo' : 'Työpäivä'}</span>
+                        {multiCar && <span className="kx-wl-kind">🚗 {vehicleName(r.vehicle, settings)}</span>}
                         {[r.start && r.end ? `${fmtTime(r.start)}–${fmtTime(r.end)}` : r.start ? `lähtö ${fmtTime(r.start)}` : '',
                           r.odoStart != null ? `mittari ${fmtOdo(r.odoStart)} → ${fmtOdo(r.odoEnd)}` : 'ei mittarilukemia',
                           r.route].filter(Boolean).join(' · ')}
