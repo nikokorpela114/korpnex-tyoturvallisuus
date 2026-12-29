@@ -7,11 +7,30 @@
 //
 // Käyttö:  <AuthGate>{({ session, profile, logout }) => ...}</AuthGate>
 import React, { useState, useEffect, useCallback } from 'react'
-import { sb } from './supabaseClient.js'
+import { sb, storedSession } from './supabaseClient.js'
+
+// Offline: profiili (rooli) tallennetaan puhelimeen, ja kirjautuneena pysytään
+// puhelimeen tallennetulla istunnolla, vaikka tunnistetta ei saada uusittua
+// ilman verkkoa. Sovellus aukeaa siis heti myös ilman yhteyttä.
+const PROFILE_KEY = 'korpnex_tt_profile_v1'
+function cachedProfile(userId) {
+  try {
+    const c = JSON.parse(localStorage.getItem(PROFILE_KEY) || 'null')
+    return c && c.userId === userId ? c.profile : undefined
+  } catch { return undefined }
+}
+function saveProfile(userId, profile) {
+  try {
+    if (profile) localStorage.setItem(PROFILE_KEY, JSON.stringify({ userId, profile }))
+    else localStorage.removeItem(PROFILE_KEY)
+  } catch { /* ei väliä */ }
+}
+const initialSession = storedSession()
 
 export default function AuthGate({ children }) {
-  const [session, setSession] = useState(undefined) // undefined = ladataan
-  const [profile, setProfile] = useState(undefined)
+  const [session, setSession] = useState(initialSession || undefined) // undefined = ladataan
+  const [profile, setProfile] = useState(() => (initialSession ? cachedProfile(initialSession.user.id) : undefined))
+  const [profileOffline, setProfileOffline] = useState(false)
   const [mode, setMode] = useState(() =>
     typeof window !== 'undefined' && /type=recovery/.test(window.location.hash) ? 'recovery' : 'login')
   const [email, setEmail] = useState('')
@@ -23,26 +42,47 @@ export default function AuthGate({ children }) {
   const [msg, setMsg] = useState('')
 
   const loadProfile = useCallback(async (userId) => {
-    const { data } = await sb.from('profiles').select('id, email, name, role, client_id').eq('id', userId).maybeSingle()
+    const cached = cachedProfile(userId)
+    if (cached) setProfile(cached) // heti näkyviin, päivitetään verkosta alla
+    const { data, error } = await sb.from('profiles').select('id, email, name, role, client_id').eq('id', userId).maybeSingle()
+    if (error) {
+      // Ei yhteyttä: käytetään tallennettua profiilia
+      setProfileOffline(!cached)
+      setProfile(cached || null)
+      return
+    }
+    setProfileOffline(false)
+    saveProfile(userId, data || null)
     setProfile(data || null)
   }, [])
 
   useEffect(() => {
+    // Istunto: Supabasen oma, tai ilman verkkoa puhelimeen tallennettu
+    const pick = s => s || storedSession()
     sb.auth.getSession().then(({ data }) => {
-      const s = data.session || null
+      const s = pick(data.session)
+      setSession(s)
+      if (s) loadProfile(s.user.id); else setProfile(null)
+    }).catch(() => {
+      const s = storedSession()
       setSession(s)
       if (s) loadProfile(s.user.id); else setProfile(null)
     })
     const { data: sub } = sb.auth.onAuthStateChange((event, s) => {
       if (event === 'PASSWORD_RECOVERY') setMode('recovery')
-      setSession(s || null)
-      if (s) loadProfile(s.user.id); else setProfile(null)
+      const next = event === 'SIGNED_OUT' ? null : pick(s)
+      setSession(next)
+      if (!next) { setProfile(null); return }
+      // Tunnisteen uusinta ei vaadi profiilin uutta hakua
+      if (event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION') return
+      loadProfile(next.user.id)
     })
     return () => sub.subscription.unsubscribe()
   }, [loadProfile])
 
   async function logout() {
-    await sb.auth.signOut()
+    saveProfile(null, null)
+    await sb.auth.signOut().catch(() => {})
     setProfile(null); setSession(null); setMode('login')
   }
 
@@ -103,6 +143,17 @@ export default function AuthGate({ children }) {
 
   // --- Kirjautunut ---
   if (session) {
+    if (!profile && profileOffline) {
+      return (
+        <Shell>
+          <div style={formStyle}>
+            <h1 style={h1}>Ei verkkoyhteyttä</h1>
+            <p style={pStyle}>Sovellus pitää avata kerran verkossa tämän päivityksen jälkeen, jotta se toimii jatkossa myös ilman yhteyttä.</p>
+            <button style={secondary} onClick={() => window.location.reload()}>Yritä uudelleen</button>
+          </div>
+        </Shell>
+      )
+    }
     if (!profile) {
       return (
         <Shell>
