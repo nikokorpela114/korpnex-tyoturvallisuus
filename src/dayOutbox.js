@@ -125,6 +125,26 @@ export async function exec(ops) {
 export const saveLiveCache = live => writeJSON(LIVE, live)
 export const loadLiveCache = () => readJSON(LIVE, { entries: [], trips: [] })
 
+// Valmiit kirjaukset + puhelimessa odottavat muutokset (uudet, muokatut, poistetut).
+// Lomakkeen tallennus ja poisto menevät jonon kautta, joten ne toimivat ilman verkkoa.
+export function pendingDone(entries, ops = pendingOps()) {
+  const map = readMap()
+  const list = (entries || []).map(e => ({ ...e }))
+  // Mukaan myös käynnissä ollut päivä, jonka tarkistus ja tallennus on jonossa
+  for (const e of loadLiveCache().entries || []) if (!list.some(x => x.id === e.id)) list.push({ ...e })
+  const matches = (x, match) => Object.entries(resolveObj(match, map)).every(([k, v]) => (Array.isArray(v) ? v.includes(x[k]) : x[k] === v))
+  for (const op of ops) {
+    if (op.table !== 'work_entries') continue
+    if (op.action === 'insert') {
+      const id = resolve(op.tmp, map)
+      if (!list.some(x => x.id === id)) list.push({ archived: false, ...resolveObj(op.row, map), id, _pending: true })
+    } else {
+      for (const x of list) if (matches(x, op.match)) Object.assign(x, resolveObj(op.fields, map), { _pending: true })
+    }
+  }
+  return list.filter(e => !e.archived && e.status !== 'kaynnissa')
+}
+
 // Haettu tila + jonossa olevat muutokset = mitä näytetään
 export function applyPending(live, ops = pendingOps()) {
   const map = readMap()
