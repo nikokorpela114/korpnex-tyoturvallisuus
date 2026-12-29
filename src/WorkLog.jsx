@@ -48,7 +48,7 @@ import { downloadUkkoTravelClaim } from './ukkoMatkalasku.js'
 import DriveLog, { TripModal, OpenTripBanner, VehiclePicker } from './DriveLog.jsx'
 import { DayStartModal, DayPanel, DAYFLOW_CSS } from './DayFlow.jsx'
 import WorkSummary, { SUMMARY_CSS } from './WorkSummary.jsx'
-import { flushOutbox, pendingCount, applyPending, saveLiveCache, loadLiveCache, isRetryable, realId } from './dayOutbox.js'
+import { flushOutbox, pendingCount, applyPending, pendingDone, saveLiveCache, loadLiveCache, isRetryable, realId, exec, tmpId, isTmp } from './dayOutbox.js'
 
 const TYOLAJIT = ['Silikonin veto', 'Elastinen saumaus', 'Akryylisaumaus', 'Pohjanauha', 'Vanhan sauman poisto', 'Ikkunan tiivistys']
 
@@ -60,7 +60,7 @@ const str = v => (v === null || v === undefined ? '' : String(v).replace('.', ',
 const hhmm = t => (t ? String(t).slice(0, 5) : '')
 const BREAK_MIN = 30
 const emptyLine = () => ({ tyolaji: '', maara: '', yksikko: 'jm', tes: '' })
-const TUNTILAJIT = ['Siivous', 'Kiireapu', 'Valmistelutyöt', 'Odotus', 'Tuntityö']
+const TUNTILAJIT = ['Siivous', 'Kiireapu', 'Valmistelutöit', 'Odotus', 'Tuntityö']
 const emptyMaterial = () => ({ nimi: '', maara: '', yksikko: 'kpl' })
 const MATERIAALIT = ['Silikoni', 'Elastinen saumausmassa', 'Akryylimassa', 'Pohjanauha', 'Primer', 'Puhdistusaine', 'Maalarinteippi']
 
@@ -192,6 +192,7 @@ export default function WorkLog({ showToast }) {
     if (offline && m.error) {
       // Ei yhteyttä: pidetään viimeksi haetut tiedot näkyvissä
       setErr('📶 Ei yhteyttä. Näytetään viimeksi haetut tiedot.')
+      setEntries(prev => pendingDone(prev.filter(e => e.work_date >= from && e.work_date <= to)).filter(e => e.work_date >= from && e.work_date <= to))
       setLoading(false)
       return
     }
@@ -224,7 +225,7 @@ export default function WorkLog({ showToast }) {
         ? 'Työajat-taulua ei löydy. Aja supabase/tyoajat.sql Supabasen SQL Editorissa.'
         : 'Työaikojen haku epäonnistui. Tarkista yhteys ja päivitä.')
       setEntries([])
-    } else setEntries(doneEntries)
+    } else setEntries(pendingDone(doneEntries).filter(e => e.work_date >= from && e.work_date <= to))
     if (!r.error) setRecent(r.data || [])
     setLoading(false)
     if (openNewRef.current) {
@@ -553,16 +554,21 @@ export default function WorkLog({ showToast }) {
     return draftToRow({ ...d, notes: '' })
   }
   const liveIds = live.entries.map(e => e.id)
-  // Käynnissä olevan päivän kirjaus tuoreena kannasta. Lomake tallentaa suoraan
-  // kantaan, joten puhelimessa odottavien kirjausten pitää ensin mennä perille.
+  // Käynnissä olevan päivän kirjaus tuoreena kannasta. Ilman verkkoa käytetään
+  // puhelimessa olevaa versiota (haettu tila + odottavat muutokset); lomakkeen
+  // tallennus menee jonoon, joten päivän voi tarkistaa ja tallentaa offline.
   async function syncedEntry(e) {
     const had = pendingCount()
     if (had) await flushOutbox().catch(() => null)
     setPending(pendingCount())
-    if (had && !pendingCount()) load() // väliaikaiset id:t → oikeat
-    if (pendingCount()) { showToast('📶 Päivän kirjaukset odottavat vielä yhteyttä. Yritä, kun verkko toimii.'); return null }
+    const local = () => {
+      const cur = applyPending(loadLiveCache()).entries.find(x => realId(x.id) === realId(e.id)) || e
+      return { ...cur, id: realId(cur.id) }
+    }
+    if (pendingCount()) return local()
+    if (had) load() // väliaikaiset id:t → oikeat
     const { data, error } = await sb.from('work_entries').select('*').eq('id', realId(e.id))
-    if (error || !data?.[0]) { showToast('📶 Ei yhteyttä, yritä hetken päästä uudelleen'); return null }
+    if (error || !data?.[0]) return local()
     return data[0]
   }
   async function reviewDay(first) {
@@ -582,26 +588,33 @@ export default function WorkLog({ showToast }) {
       showToast(row.kind === 'urakka' ? '⚠ Lisää vähintään yksi urakka- tai tuntirivi (määrä ja hinta)' : '⚠ Kirjoita tunnit'); return
     }
     setSaving(true)
-    const res = draft.id
-      ? await sb.from('work_entries').update(row).eq('id', draft.id).select()
-      : await sb.from('work_entries').insert([row]).select()
+    // Tallennus jonon kautta: toimii myös ilman verkkoa (lähtee, kun yhteys palaa)
+    const id = draft.id ? realId(draft.id) : tmpId()
+    const ops = draft.id
+      ? [{ table: 'work_entries', action: 'update', match: { id }, fields: row }]
+      : [{ table: 'work_entries', action: 'insert', tmp: id, row }]
+    // Liitetty ajo: uusi kirjaus liitetään ajoon, auto ja (tarkistuksessa) km pysyvät samoina
+    if (!draft.id && draft._tripId) ops.push({ table: 'wl_trips', action: 'update', match: { id: draft._tripId }, fields: { entry_id: id } })
+    if (draft.id) {
+      const fields = { vehicle: row.vehicle || null, ...(draft._finalize ? { km: num(row.km) } : {}) }
+      ops.push({ table: 'wl_trips', action: 'update', match: { entry_id: id, archived: false }, fields })
+    }
+    const res = await exec(ops)
     setSaving(false)
+    setPending(pendingCount())
     if (res.error) {
       console.error('work_entries save failed:', res.error)
       showToast(/column|schema cache/i.test(res.error.message || '') ? '⚠ Tietokanta pitää päivittää: aja supabase/tyoajat.sql uudelleen' : '⚠ Tallennus epäonnistui')
       return
     }
-    const saved = res.data?.[0]
-    if (saved && !draft.id && draft._tripId) {
-      await sb.from('wl_trips').update({ entry_id: saved.id }).eq('id', draft._tripId)
-    }
-    // Liitetyn ajon auto pysyy samana kuin työpäivän auto
-    if (saved && draft.id) {
-      await sb.from('wl_trips').update({ vehicle: saved.vehicle || null }).eq('entry_id', saved.id).eq('archived', false)
-    }
-    // Liitetyn ajon km pysyy samana kuin työpäivän km (tarkistuksessa korjattu jako)
-    if (saved && draft._finalize) {
-      await sb.from('wl_trips').update({ km: num(saved.km) }).eq('entry_id', saved.id).eq('archived', false)
+    const saved = { ...row, id: realId(id) }
+    if (res.queued) {
+      // Näytetään heti listassa, vaikka kanta ei ole vielä saanut sitä
+      setEntries(prev => {
+        const others = prev.filter(e => e.id !== saved.id && e.id !== draft.id)
+        return stillLive ? others : [...others, { ...(prev.find(e => e.id === draft.id) || {}), ...saved, _pending: true }]
+      })
+      if (draft._finalize || draft.status === 'kaynnissa') setLive(applyPending(loadLiveCache()))
     }
     if (draft._finalize) {
       const next = live.entries.find(e => realId(e.id) !== draft.id && e.status === 'kaynnissa')
@@ -611,9 +624,9 @@ export default function WorkLog({ showToast }) {
         load()
         return
       }
-      showToast('✓ Työpäivä tallennettu')
+      showToast(res.queued ? '📶 Työpäivä tallennettu puhelimeen, lähtee kun verkko palaa' : '✓ Työpäivä tallennettu')
       changeTab('kirjaukset')
-    } else showToast(draft.id ? '✓ Muutokset tallennettu' : '✓ Työpäivä kirjattu')
+    } else showToast(res.queued ? '📶 Tallennettu puhelimeen, lähtee kun verkko palaa' : draft.id ? '✓ Muutokset tallennettu' : '✓ Työpäivä kirjattu')
     if (!draft.id) changeTab('kirjaukset')
     setDraft(null)
     if (saved && (saved.work_date < range.from || saved.work_date > range.to)) setAnchor(saved.work_date)
@@ -633,15 +646,18 @@ export default function WorkLog({ showToast }) {
 
   async function archive(e) {
     if (!window.confirm(`Poistetaanko merkintä ${fmtDate(e.work_date)} (${e.client_name})?`)) return
-    const { error } = await sb.from('work_entries').update({ archived: true }).eq('id', e.id)
-    if (error) { showToast('⚠ Poisto epäonnistui'); return }
-    showToast('🗑 Merkintä poistettu'); setDraft(null); load()
+    const r = await exec([{ table: 'work_entries', action: 'update', match: { id: realId(e.id) }, fields: { archived: true } }])
+    if (r.error) { showToast('⚠ Poisto epäonnistui'); return }
+    setPending(pendingCount())
+    if (r.queued) setEntries(prev => prev.filter(x => x.id !== e.id))
+    showToast(r.queued ? '🗑 Poistettu, lähtee kantaan kun verkko palaa' : '🗑 Merkintä poistettu'); setDraft(null); load()
   }
 
   // Lasku ja päivien merkintä tallentuvat yhtenä toimintona (wl_mark_invoiced):
   // joko molemmat onnistuvat tai ei kumpikaan. Laskulle tallentuu kopio riveistä
   // ja hinnoista laskutushetkellä.
   async function markInvoiced({ list, client, cl, number, date }) {
+    if (list.some(e => isTmp(e.id) || e._pending)) { showToast('📶 Osa kirjauksista odottaa vielä yhteyttä. Laskuta, kun ne ovat lähteneet.'); return false }
     const inv = buildInvoice(list, settings)
     const net = round2((inv.kaannetty?.net || 0) + (inv.alv?.net || 0))
     const vat = round2(inv.alv?.vat || 0)
@@ -773,7 +789,7 @@ export default function WorkLog({ showToast }) {
 
       <DayPanel
         live={live} sites={sites} clients={clients} settings={settings} makeEntryRow={makeEntryRow} showToast={showToast}
-        onChanged={async (o = {}) => { await load(); if (o.review && live.entries[0] && !pendingCount()) reviewDay(live.entries[0]) }}
+        onChanged={async (o = {}) => { await load(); if (o.review && live.entries[0]) reviewDay(live.entries[0]) }}
         onReview={reviewDay}
         onEdit={async e => { const f = await syncedEntry(e); if (f) editDraft(f) }}
       />
@@ -1155,7 +1171,7 @@ export default function WorkLog({ showToast }) {
                   <button className="kx-wl-row-main" onClick={() => editDraft(e)}>
                     <div className="kx-wl-date">{new Date(e.work_date + 'T12:00:00').toLocaleDateString('fi-FI', { weekday: 'short', day: 'numeric', month: 'numeric' })}</div>
                     <div className="kx-wl-row-body">
-                      <div className="kx-wl-row-title">{e.client_name}{e.site ? `, ${e.site}` : ''}</div>
+                      <div className="kx-wl-row-title">{e.client_name}{e.site ? `, ${e.site}` : ''}{e._pending && <span title="Odottaa yhteyttä" style={{ marginLeft: 6 }}>📶</span>}</div>
                       <div className="kx-wl-row-sub">
                         <span className={`kx-wl-kind kx-wl-kind-${kindShown}`}>{KIND_LABELS[kindShown]}</span>
                         {e.start_time && e.end_time && `${fmtTime(e.start_time)}–${fmtTime(e.end_time)}${e.break_minutes ? ` (−${e.break_minutes} min)` : ''} · `}
